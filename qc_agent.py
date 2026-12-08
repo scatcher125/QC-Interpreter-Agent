@@ -17,13 +17,21 @@
 # Assay type can be selected as `wes` or `wgs` and is selected using --assay. It determines the QC tool 
 # parsed (`wes` → Picard, `wgs` → Alfred), the threshold set, which metrics are reported, and the 
 # interpretation context given to the LLM.
+# Cohort comparison is optional and is selected using --cohort-dir, which points to a directory of Alfred 
+# `*.summary.txt` files (subdirectories included). The sample's MedianCoverage and DuplicateFraction are 
+# compared against the cohort as histograms and percentiles, which are added to the report and passed to 
+# the LLM as context. The cohort does not change the PASS/WARN/FAIL verdict. WGS cohort is supported; 
+# WES cohort is to be built.
 # Agent uses free Gemini LLM by default but can be configured to use other LLM providers supported by LangChain 
 # (OpenAI, Anthropic etc.).
-# Output: Report including PASS/WARN/FAIL status and plain English summary.
+# Output: Report including PASS/WARN/FAIL status and plain English summary. With --cohort-dir, the report 
+# also includes a cohort context section, and histograms (PNG) are saved next to --output and embedded in 
+# Markdown reports.
 # Usage:
 #   python qc_agent.py --input sample_qc.alfred.qc.summary.txt
 #   python qc_agent.py --input sample_qc.alfred.qc.summary.txt --assay wgs
 #   python qc_agent.py --input sample_qc.alfred.qc.summary.txt --output report.md
+#   python qc_agent.py --input sample_qc.alfred.qc.summary.txt --cohort-dir cohort/ --output reports/report.md
 #   python qc_agent.py --input sample_qc.alfred.qc.summary.txt --model gemini-2.5-flash
 #   python qc_agent.py --input sample_qc.alfred.qc.summary.txt --model claude-3-5-sonnet-20241022 --provider anthropic
 #   python qc_agent.py --input sample_qc.alfred.qc.summary.txt --model gpt-4o --provider openai
@@ -31,9 +39,16 @@
 # ---------
 # load requirements
 import gzip
+import re
 import argparse
+import statistics
+from pathlib import Path
 from functools import lru_cache
 from typing import TypedDict
+import matplotlib
+import math
+matplotlib.use("Agg")  # save plots to file without a display window (e.g. on HPC)
+import matplotlib.pyplot as plt
 from langgraph.graph import StateGraph, END
 from langchain.chat_models import init_chat_model
 # STATE
@@ -47,6 +62,9 @@ class QCState(TypedDict):
     model_name: str          # LLM model name   
     model_provider: str      # LLM provider
     assay_type: str          # "wes" or "wgs"
+    cohort_dir: str          # Optional directory of cohort QC files
+    output_path: str         # Optional report path; cohort plots are saved alongside
+    cohort_stats: dict       # Cohort comparison results
 # ---------------------------------------------------------------------------
 # ASSAY CONFIGURATION
 # Each assay defines its own QC tool, threshold set and LLM prompt glossary. Fraction metrics are 0-1.
@@ -126,6 +144,46 @@ ASSAY_CONFIG = {
     },
 }
 # ---------------------------------------------------------------------------
+# COHORT CONFIGURATION
+# Each cohort metric is compared against the cohort found in --cohort-dir. Cohort results are 
+# context only; they are shown in the report and passed to the LLM, but do not change the 
+# PASS/WARN/FAIL verdict.
+# ---------------------------------------------------------------------------
+# Metrics compared against the cohort.
+COHORT_METRICS = ["MedianCoverage", "DuplicateFraction"]
+# Minimum number of cohort samples with a value before a metric is compared.
+MIN_COHORT_SIZE = 5
+# Plot colours.
+COHORT_COLOUR = "#d1d5db"       # cohort histogram fill (light grey)
+COHORT_EDGE_COLOUR = "#ffffff"  # thin white outline so adjacent narrow bars stay distinct
+SAMPLE_COLOUR = "#dc2626"       # sample marker (red)
+THRESHOLD_COLOUR = "#a1a3a6"    # WARN and FAIL threshold lines (grey)
+# Threshold keys → (level, comparison) for plot legends.
+THRESHOLD_LABELS = {
+    "warn_low":  ("WARN", "<"),
+    "warn_high": ("WARN", ">"),
+    "fail_low":  ("FAIL", "<"),
+    "fail_high": ("FAIL", ">"),
+}
+# Threshold line style per level: WARN dotted, FAIL solid.
+THRESHOLD_LINESTYLES = {"WARN": "--", "FAIL": "-"}
+# Threshold line width (WARN and FAIL).
+THRESHOLD_LINEWIDTH = 1
+# Plot settings per metric:
+#   bin_width – fixed histogram bin width
+#   x_range   – fixed x-axis limits; if omitted, the axis fits the cohort and the sample
+#   fmt       – number format for plot legend labels and report text; if omitted, general format (:g)
+PLOT_SETTINGS = {
+    "MedianCoverage":    {"bin_width": 5.0},
+    "DuplicateFraction": {"bin_width": 0.05, "x_range": (0.0, 1.0), "fmt": ".2f"}
+}
+# Cohort plot size in inches (width, height). Smaller figures make the text larger relative to the plot.
+PLOT_FIGSIZE = (4, 2.5)
+# Display width of each cohort plot in Markdown reports, so two fit side by side.
+PLOT_DISPLAY_WIDTH = "48%"
+# Cohort plot font sizes in points.
+PLOT_FONT_SIZES = {"title": 8, "label": 7, "ticks": 6, "legend": 6}
+# ---------------------------------------------------------------------------
 # INPUT FORMAT CONFIGURATION
 # Alfred QC metrics are read from the summary text file: one header row of metric
 # names and one data row of values. Alfred's column headers match the canonical 
@@ -192,6 +250,29 @@ def load_qc_text(path: str) -> dict:
     """Reads the Alfred `*.txt` summary (optionally gzipped) and returns a flat dict of metrics."""
     with _open_maybe_gzip(path) as fh:
         return parse_qc_text(fh.read())
+# function to load all Alfred QC summaries in a cohort directory
+def load_cohort(cohort_dir: str) -> list:
+    """
+    Finds all `*.summary.txt` files in the cohort directory, subdirectories included, and
+    parses each with load_qc_text. Unreadable files are reported and skipped, so one bad
+    file does not stop the report.
+    """
+    cohort = []
+    for path in sorted(Path(cohort_dir).rglob("*.summary.txt")):
+        if not path.is_file():
+            continue
+        try:
+            cohort.append(load_qc_text(str(path)))
+        except (ValueError, OSError, UnicodeDecodeError) as exc:
+            print(f"Skipping cohort file {path}: {exc}")
+    return cohort
+# function to check a value is a number
+def _is_number(value) -> bool:
+    """
+    Returns True for int or float; False for None, strings and bools (bool is a
+    subclass of int, so it is excluded explicitly).
+    """
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 # function to evaluate metrics against thresholds
 def evaluate_metrics(parsed_metrics: dict,
                      thresholds: dict = None,
@@ -244,11 +325,74 @@ def overall_pass_fail(evaluated: dict) -> str:
         return "WARN"
     else:
         return "PASS"
+# function to build fixed-width histogram bin edges
+def _bin_edges(values: list, sample_value, bin_width: float, x_range: tuple = None) -> list:
+    """
+    Returns bin edges spaced bin_width apart. With x_range, edges span the fixed range.
+    Otherwise edges start and end on whole multiples of bin_width just beyond the lowest
+    and highest of the cohort values and the sample value.
+    """
+    if x_range is not None:
+        lo, hi = x_range
+    else:
+        lo = math.floor(min(min(values), sample_value) / bin_width) * bin_width
+        hi = math.ceil(max(max(values), sample_value) / bin_width) * bin_width
+        if hi <= lo:
+            hi = lo + bin_width
+    n_bins = max(1, round((hi - lo) / bin_width))
+    return [lo + i * bin_width for i in range(n_bins + 1)]
+# function to plot cohort distribution of a metric, with the sample and thresholds marked
+def plot_cohort_metric(metric: str, values: list, sample_value, thresholds: dict,
+                       cohort_label: str, out_path: Path) -> None:
+    """
+    Plots the cohort as a light grey histogram, the sample as a red line, and the
+    thresholds as grey lines (WARN dashed, FAIL solid). Bin width, x range and label
+    number format are set per metric in PLOT_SETTINGS; figure size and font sizes are
+    set by PLOT_FIGSIZE and PLOT_FONT_SIZES. Saves to out_path.
+    """
+    settings = PLOT_SETTINGS.get(metric, {})
+    fmt = settings.get("fmt", "g")
+    x_range = settings.get("x_range")
+    bin_width = settings.get("bin_width")
+    bins = _bin_edges(values, sample_value, bin_width, x_range) if bin_width else "auto"
+    fig, ax = plt.subplots(figsize=PLOT_FIGSIZE)
+    ax.hist(values, bins=bins, color=COHORT_COLOUR, edgecolor=COHORT_EDGE_COLOUR,
+            linewidth=0.5, label=f"Cohort (n={len(values)})")
+    for key, (level, op) in THRESHOLD_LABELS.items():
+        if key in thresholds:
+            ax.axvline(thresholds[key], color=THRESHOLD_COLOUR,
+                       linestyle=THRESHOLD_LINESTYLES[level], linewidth=THRESHOLD_LINEWIDTH,
+                       label=f"{level} ({op}{thresholds[key]:{fmt}})")
+    ax.axvline(sample_value, color=SAMPLE_COLOUR, linewidth=2,
+               label=f"This sample ({sample_value:{fmt}})")
+    if x_range is not None:
+        ax.set_xlim(*x_range)
+    ax.set_title(f"{metric} — {cohort_label}", fontsize=PLOT_FONT_SIZES["title"])
+    ax.set_xlabel(metric, fontsize=PLOT_FONT_SIZES["label"])
+    ax.set_ylabel("Number of samples", fontsize=PLOT_FONT_SIZES["label"])
+    ax.tick_params(labelsize=PLOT_FONT_SIZES["ticks"])
+    ax.legend(frameon=False, fontsize=PLOT_FONT_SIZES["legend"])
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+# function to describe a cohort metric in one line, for the report and LLM prompt
+def _cohort_line(metric: str, s: dict, round_values: bool = True) -> str:
+    """
+    Returns the cohort comparison for a metric, or the reason the comparison was skipped.
+    round_values=True (reports) uses the metric's format from PLOT_SETTINGS;
+    round_values=False (LLM prompt) uses the general format (:g).
+    """
+    if s.get("note"):
+        return f"{metric}: {s['note']}"
+    fmt = PLOT_SETTINGS.get(metric, {}).get("fmt", "g") if round_values else "g"
+    return (f"{metric}: {s['value']:{fmt}} — higher than {s['pct_below']:.0f}% of {s['n']} "
+            f"cohort samples (cohort median {s['median']:{fmt}})")
 # NODE 1 — ASSAY ROUTER
 def route_assay(state: QCState) -> QCState:
     """
     Validates the requested assay type and writes it back to state. Runs first, as the
-    assay selects both the parse node (WES → Picard, WGS → Alfred) and the evaluate node.
+    assay selects the parse node (WES → Picard, WGS → Alfred), the evaluate node and
+    the cohort node.
     A pre-loaded raw_input (no input_path) is passed straight through, which keeps the
     graph usable programmatically and in tests.
     """
@@ -301,7 +445,54 @@ def evaluate_qc_wes(state: QCState) -> QCState:
 def evaluate_qc_wgs(state: QCState) -> QCState:
     """Select whole-genome QC metrics and compare them against the WGS thresholds."""
     return _evaluate_qc(state, "wgs")
-# NODE 4
+def cohort_branch(state: QCState) -> str:
+    """Conditional-edge selector: returns "cohort" if --cohort-dir was given, otherwise "skip"."""
+    return "cohort" if state.get("cohort_dir") else "skip"
+# NODE 4a — WES COHORT
+def evaluate_cohort_wes(state: QCState) -> QCState:
+    """Compare exome QC metrics against a WES cohort. To be built."""
+    raise NotImplementedError("WES cohort comparison is not supported yet.")
+# NODE 4b — WGS COHORT
+def evaluate_cohort_wgs(state: QCState) -> QCState:
+    """
+    Compare the sample's COHORT_METRICS against the WGS cohort in state["cohort_dir"].
+    Histograms are saved next to the report if an output path is given. Context only;
+    the PASS/WARN/FAIL verdict is not changed.
+    """
+    metrics = state["parsed_metrics"]
+    thresholds = ASSAY_CONFIG["wgs"]["thresholds"]
+    cohort = load_cohort(state["cohort_dir"])
+    plot_dir = Path(state["output_path"]).parent if state.get("output_path") else None
+    if plot_dir is not None:
+        plot_dir.mkdir(parents=True, exist_ok=True)
+    safe_id = re.sub(r"[^\w.-]", "_", str(metrics["sample_id"]))  # sample ID safe for filenames
+    results = {}
+    for metric in COHORT_METRICS:
+        value = metrics.get(metric)
+        values = [r[metric] for r in cohort if _is_number(r.get(metric))]
+        if not _is_number(value):
+            results[metric] = {"note": "sample value not available; cohort comparison skipped"}
+            continue
+        if len(values) < MIN_COHORT_SIZE:
+            results[metric] = {"note": f"only {len(values)} cohort samples have a value "
+                                       f"(minimum {MIN_COHORT_SIZE}); cohort comparison skipped"}
+            continue
+        stats = {
+            "value": value,
+            "n": len(values),
+            "median": statistics.median(values),
+            "pct_below": 100 * sum(v < value for v in values) / len(values),
+            "plot": None,
+        }
+        if plot_dir is not None:
+            plot_path = plot_dir / f"{safe_id}.{metric}.png"
+            plot_cohort_metric(metric, values, value, thresholds.get(metric, {}),
+                               "WGS cohort", plot_path)
+            stats["plot"] = str(plot_path)
+        results[metric] = stats
+    cohort_stats = {"cohort_dir": state["cohort_dir"], "n_files": len(cohort), "metrics": results}
+    return {**state, "cohort_stats": cohort_stats}
+# NODE 5
 # function: generate QC summary in natural language
 def generate_llm_summary(state: QCState) -> QCState:
     """Use an LLM to generate a plain-English QC summary."""
@@ -328,6 +519,14 @@ def generate_llm_summary(state: QCState) -> QCState:
             metric_lines.append(f"  - {metric}: {value} [{status}]")
         else:
             metric_lines.append(f"  - {metric}: Not available [{status}]")
+    # Build cohort block for prompt (only if cohort comparison ran)
+    cohort_stats = state.get("cohort_stats")
+    cohort_block, cohort_ask = "", ""
+    if cohort_stats:
+        cohort_lines = [f"  - {_cohort_line(m, s, round_values=False)}" for m, s in cohort_stats["metrics"].items()]
+        cohort_block = ("Cohort Context (for comparison only; the Overall Status above is final "
+                        "and must not be changed):\n" + "\n".join(cohort_lines) + "\n")
+        cohort_ask = "- One sentence on how this sample compares with the cohort\n"
     prompt = f"""You are a senior bioinformatician reviewing sequencing QC metrics for a research collaborator 
 who is an expert biologist but has no computational background. Your job is to explain whether 
 this sample passed quality control and what the results mean for their downstream analysis.
@@ -339,13 +538,13 @@ Assay: {cfg['label']}
 Overall Status: {metrics['overall_status']}
 QC Metrics (status: PASS/WARN/FAIL/INFO/MISSING):
 {chr(10).join(metric_lines)}
-Metric notes:
+{cohort_block}Metric notes:
 {cfg['glossary']}
 Please write a short plain prose response (no numbered lists, no bullet points) covering:
 - A 2-3 sentence summary of the overall sample quality
 - Whether downstream analysis (e.g. variant calling) can proceed
 - Any recommended actions if there are issues
-Keep the total response under 120 words.
+{cohort_ask}Keep the total response under 120 words.
 """
     response = llm.invoke(prompt)
     content = response.content
@@ -360,7 +559,7 @@ Keep the total response under 120 words.
         )
     summary = summary.strip()
     return {**state, "llm_summary": summary}
-# NODE 5
+# NODE 6
 # function: combine QC metrics & LLM summary into a clean human-readable report
 def format_report(state: QCState) -> QCState:
     """Assemble the final human-readable QC report as text."""
@@ -377,6 +576,16 @@ def format_report(state: QCState) -> QCState:
             metric_lines.append(f"  {icon} {metric:<22} {value}")
         else:
             metric_lines.append(f"  {icon} {metric:<22} N/A")
+    # Build cohort section (only if cohort comparison ran)
+    cohort_stats = state.get("cohort_stats")
+    cohort_section = ""
+    if cohort_stats:
+        cohort_lines = [f"  Cohort files found: {cohort_stats['n_files']}"]
+        for metric, s in cohort_stats["metrics"].items():
+            cohort_lines.append(f"  - {_cohort_line(metric, s)}")
+            if s.get("plot"):
+                cohort_lines.append(f"    Plot: {s['plot']}")
+        cohort_section = "COHORT CONTEXT\n--------------\n" + "\n".join(cohort_lines) + "\n"
     assay_label = metrics.get("assay_label", "Whole Genome Sequencing (WGS)")
     report = f"""
 ================================================================================
@@ -389,7 +598,7 @@ METRICS SUMMARY
 ---------------
 {chr(10).join(metric_lines)}
   Legend: ✅ PASS  ⚠️ WARN  ❌ FAIL  ℹ️ INFO (not thresholded)  ❓ MISSING
-BIOLOGICAL INTERPRETATION
+{cohort_section}BIOLOGICAL INTERPRETATION
 -----------------------------------
 {state['llm_summary']}
 ================================================================================
@@ -397,24 +606,32 @@ BIOLOGICAL INTERPRETATION
     return {**state, "output_report": report}
 # Mermaid node shapes and labels, following the Mermaid docs' flowchart meanings.
 NODE_SHAPES = {
-    "__start__":       "([Start])",           # terminal point
-    "route_assay":     "{Assay type?}",       # decision
-    "parse_picard":    "[/Read Picard QC/]",  # data input
-    "parse_alfred":    "[/Read Alfred QC/]",
-    "evaluate_qc_wes": "[Evaluate WES QC]",   # process
-    "evaluate_qc_wgs": "[Evaluate WGS QC]",
-    "llm_summary":     "[[LLM summary]]",     # subprocess
-    "format_report":   "[Format report]",
-    "__end__":         "([End])",             # capitalised: lowercase 'end' breaks Mermaid
+    "__start__":           "([Start])",                       # terminal point
+    "route_assay":         "{Assay type?}",                   # decision
+    "parse_picard":        "[/Read Picard QC/]",              # data input
+    "parse_alfred":        "[/Read Alfred QC/]",
+    "evaluate_qc_wes":     "[Evaluate WES QC]",               # process
+    "evaluate_qc_wgs":     "[Evaluate WGS QC]",
+    "evaluate_cohort_wes": "[Evaluate against WES cohort]",
+    "evaluate_cohort_wgs": "[Evaluate against WGS cohort]",
+    "llm_summary":         "[[LLM summary]]",                 # subprocess
+    "format_report":       "[Format report]",
+    "__end__":             "([End])",                         # capitalised: lowercase 'end' breaks Mermaid
 }
+# Decision nodes (diamond shapes). Only edges leaving these nodes are labelled; other
+# branches, such as the optional cohort detour, are shown by the arrows alone.
+DECISION_NODES = {node for node, shape in NODE_SHAPES.items() if shape.startswith("{")}
 # function: render the compiled graph as a Mermaid diagram for Markdown reports
-def workflow_mermaid(assay: str | None = None, fenced: bool = True) -> str:
+def workflow_mermaid(assay: str | None = None, fenced: bool = True, cohort: bool = False) -> str:
     """
     Render the compiled LangGraph as a Mermaid flowchart. Nodes and edges are read from
     the compiled graph; shapes and labels come from NODE_SHAPES. Classic Mermaid syntax
     is used so older bundled builds (e.g. in browser extensions) can draw it.
     With a known assay, the path that ran is drawn with thick blue arrows and bold,
-    blue-tinted boxes; the branch not taken is dotted with dashed, unfilled boxes.
+    blue-tinted boxes; branches not taken are dotted with dashed, unfilled boxes.
+    cohort=True means the cohort comparison ran, so the direct evaluate → LLM summary
+    edge is dotted; otherwise the cohort node and its edges are dotted. Only edges
+    leaving decision nodes (DECISION_NODES) are labelled.
     With no assay (e.g. --diagram), every node and edge uses one neutral style.
     Tinted fills leave text colour to the theme, and mid-tone lines and borders
     read on both light and dark pages.
@@ -427,22 +644,26 @@ def workflow_mermaid(assay: str | None = None, fenced: bool = True) -> str:
         if not fenced:
             raise
         return f"\n## Workflow\n\n_Diagram unavailable: {type(exc).__name__}: {exc}_\n"
-    # Nodes on branches that did not run: the other assay's parse and evaluate nodes.
+    # Nodes on branches that did not run: the other assay's nodes, and the cohort node if not used.
     skipped = set()
     if assay in ASSAY_CONFIG:
         for a, cfg in ASSAY_CONFIG.items():
             if a != assay:
-                skipped |= {f"parse_{cfg['tool'].lower()}", f"evaluate_qc_{a}"}
+                skipped |= {f"parse_{cfg['tool'].lower()}", f"evaluate_qc_{a}", f"evaluate_cohort_{a}"}
+        if not cohort:
+            skipped.add(f"evaluate_cohort_{assay}")
     lines = ["flowchart TD"]
     for node_id in g.nodes:
         lines.append(f"    {node_id}{NODE_SHAPES.get(node_id, f'[{node_id}]')}")
     # linkStyle targets edges by position, so record each edge's index as it is written.
     path_links, skipped_links = [], []
     for i, edge in enumerate(g.edges):
-        label = f"|{str(edge.data).upper()}|" if edge.data else ""
+        label = f"|{str(edge.data).upper()}|" if edge.data and edge.source in DECISION_NODES else ""
+        # Direct evaluate → LLM summary arrow; not taken when the cohort comparison ran.
+        is_cohort_skip = edge.source.startswith("evaluate_qc_") and edge.target == "llm_summary"
         if assay not in ASSAY_CONFIG:
             arrow = "-->"
-        elif edge.source in skipped or edge.target in skipped:
+        elif edge.source in skipped or edge.target in skipped or (cohort and is_cohort_skip):
             arrow = "-.->"
             skipped_links.append(str(i))
         else:
@@ -453,14 +674,20 @@ def workflow_mermaid(assay: str | None = None, fenced: bool = True) -> str:
     lines.append("    classDef default fill:#64748b,fill-opacity:0.08,stroke:#64748b,stroke-width:1px;")
     if assay in ASSAY_CONFIG:
         ran = [n for n in g.nodes if n not in skipped]
+        not_ran = [n for n in g.nodes if n in skipped]
         lines += [
             "    classDef ran fill:#3b82f6,fill-opacity:0.15,stroke:#3b82f6,stroke-width:2px,font-weight:bold;",
             "    classDef skipped fill-opacity:0,stroke:#64748b,stroke-width:1px,stroke-dasharray:4 3;",
-            f"    class {','.join(ran)} ran;",
-            f"    class {','.join(n for n in g.nodes if n in skipped)} skipped;",
-            f"    linkStyle {','.join(path_links)} stroke:#3b82f6,stroke-width:3px;",
-            f"    linkStyle {','.join(skipped_links)} stroke:#64748b,stroke-width:1px;",
         ]
+        # Empty class or linkStyle lists break Mermaid, so only write the ones in use.
+        if ran:
+            lines.append(f"    class {','.join(ran)} ran;")
+        if not_ran:
+            lines.append(f"    class {','.join(not_ran)} skipped;")
+        if path_links:
+            lines.append(f"    linkStyle {','.join(path_links)} stroke:#3b82f6,stroke-width:3px;")
+        if skipped_links:
+            lines.append(f"    linkStyle {','.join(skipped_links)} stroke:#64748b,stroke-width:1px;")
     else:
         lines.append("    linkStyle default stroke:#64748b,stroke-width:1.5px;")
     body = "\n".join(lines)
@@ -471,7 +698,7 @@ def workflow_mermaid(assay: str | None = None, fenced: bool = True) -> str:
 def format_report_markdown(state: QCState) -> str:
     """
     Markdown report. Uses a table so alignment survives proportional fonts,
-    and embeds the workflow diagram.
+    and embeds the cohort plots (if any) and the workflow diagram.
     """
     metrics = state["parsed_metrics"]
     evaluated = metrics["evaluated"]
@@ -481,6 +708,19 @@ def format_report_markdown(state: QCState) -> str:
         value = result["value"]
         shown = value if value is not None else "N/A"
         rows.append(f"| {icons.get(result['status'], '')} | {metric} | {shown} | {result['status']} |")
+    # Build cohort section (only if cohort comparison ran); plots sit next to the report, so link by filename
+    cohort_stats = state.get("cohort_stats")
+    cohort_section = ""
+    if cohort_stats:
+        cohort_lines = [f"Cohort files found: {cohort_stats['n_files']}", ""]
+        images = []
+        for metric, s in cohort_stats["metrics"].items():
+            cohort_lines.append(f"- {_cohort_line(metric, s)}")
+            if s.get("plot"):
+                images.append(f'<img src="{Path(s["plot"]).name}" alt="{metric} cohort distribution" '
+                              f'width="{PLOT_DISPLAY_WIDTH}">')
+        cohort_section = ("## Cohort Context\n" + "\n".join(cohort_lines) + "\n\n"
+                          + "\n\n".join(images) + ("\n\n" if images else ""))
     return f"""# QC Report — {metrics['sample_id']}
 **Assay:** {metrics.get('assay_label', '')}  
 **QC tool:** {metrics.get('qc_tool', '')}  
@@ -490,17 +730,19 @@ def format_report_markdown(state: QCState) -> str:
 |--|--------|-------|--------|
 {chr(10).join(rows)}
 Legend: ✅ PASS ⚠️ WARN ❌ FAIL ℹ️ INFO (not thresholded) ❓ MISSING
-## Biological Interpretation
+{cohort_section}## Biological Interpretation
 {state['llm_summary']}
-{workflow_mermaid(metrics.get('assay_type'))}
+{workflow_mermaid(metrics.get('assay_type'), cohort=bool(cohort_stats))}
 """
 # function: Build LangGraph
 @lru_cache(maxsize=1)
 def build_graph():
     """
-    route_assay ──┬─→ parse_alfred ──→ evaluate_qc_wgs ─┐
-                  └─→ parse_picard ──→ evaluate_qc_wes ─┴─→ llm_summary
-                                                            → format_report → END
+    route_assay ──┬─→ parse_alfred ──→ evaluate_qc_wgs ─┬─(cohort)→ evaluate_cohort_wgs ─┐
+                  │                                     └─(skip)─────────────────────────┤
+                  │                                     ┌─(cohort)→ evaluate_cohort_wes ─┤
+                  └─→ parse_picard ──→ evaluate_qc_wes ─┴─(skip)─────────────────────────┴─→ llm_summary
+                                                                                             → format_report → END
     """
     graph = StateGraph(QCState)
     graph.add_node("route_assay", route_assay)
@@ -508,6 +750,8 @@ def build_graph():
     graph.add_node("parse_picard", parse_picard_input)
     graph.add_node("evaluate_qc_wgs", evaluate_qc_wgs)
     graph.add_node("evaluate_qc_wes", evaluate_qc_wes)
+    graph.add_node("evaluate_cohort_wgs", evaluate_cohort_wgs)
+    graph.add_node("evaluate_cohort_wes", evaluate_cohort_wes)
     graph.add_node("llm_summary", generate_llm_summary)
     graph.add_node("format_report", format_report)
     graph.set_entry_point("route_assay")
@@ -518,8 +762,18 @@ def build_graph():
     )
     graph.add_edge("parse_alfred", "evaluate_qc_wgs")
     graph.add_edge("parse_picard", "evaluate_qc_wes")
-    graph.add_edge("evaluate_qc_wgs", "llm_summary")
-    graph.add_edge("evaluate_qc_wes", "llm_summary")
+    graph.add_conditional_edges(
+        "evaluate_qc_wgs",
+        cohort_branch,
+        {"cohort": "evaluate_cohort_wgs", "skip": "llm_summary"},
+    )
+    graph.add_conditional_edges(
+        "evaluate_qc_wes",
+        cohort_branch,
+        {"cohort": "evaluate_cohort_wes", "skip": "llm_summary"},
+    )
+    graph.add_edge("evaluate_cohort_wgs", "llm_summary")
+    graph.add_edge("evaluate_cohort_wes", "llm_summary")
     graph.add_edge("llm_summary", "format_report")
     graph.add_edge("format_report", END)
     return graph.compile()
@@ -536,6 +790,10 @@ def main():
     parser.add_argument("--assay", default="wgs", choices=["wes", "wgs"], type=str.lower,
                         help="Assay type, selects QC tool (wes: Picard, wgs: Alfred), "
                              "threshold set and interpretation context (default: wgs)")
+    parser.add_argument("--cohort-dir", default=None,
+                        help="Optional directory of *.summary.txt files (subdirectories included) "
+                             "to compare the sample against. Plots are saved next to --output "
+                             "(WGS only for now)")
     parser.add_argument("--diagram", action="store_true",
                         help="Print the workflow graph as a Mermaid diagram and exit")
     args = parser.parse_args()
@@ -545,12 +803,17 @@ def main():
         return
     if not args.input:
         parser.error("--input is required unless --diagram is given")
+    # Check cohort directory exists before running the graph.
+    if args.cohort_dir and not Path(args.cohort_dir).is_dir():
+        parser.error(f"--cohort-dir is not a directory: {args.cohort_dir}")
     graph = build_graph()
     result = graph.invoke({
         "input_path": args.input,
         "model_name": args.model,
         "model_provider": args.provider,
         "assay_type": args.assay,
+        "cohort_dir": args.cohort_dir,
+        "output_path": args.output,
     })
     print(result["output_report"])
     if args.output:
