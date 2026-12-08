@@ -217,3 +217,11 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 .Rproj.user
+
+# Sensitive files
+id_mapping_summary.tsv
+**/id_mapping_summary.tsv
+*.summary.txt
+*.summary.txt.gz
+*.json.gz
+*.md
