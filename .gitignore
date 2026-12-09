@@ -225,4 +225,4 @@ id_mapping_summary.tsv
 *.summary.txt.gz
 *.json.gz
 *.md
-.png
+*.png
